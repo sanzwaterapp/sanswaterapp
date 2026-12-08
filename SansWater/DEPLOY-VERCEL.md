@@ -56,6 +56,8 @@ Gunakan proyek depot yang sudah ada. Akun, password hash, sesi dan seluruh data 
 
 Tabel privat `depot_private.login_limits` untuk pembatasan login telah ditambahkan pada proyek ini. `setup.sql` disertakan untuk pemulihan/instalasi ulang di proyek yang sudah memiliki schema bisnis. Tabel dibatasi hanya untuk role backend, dengan RLS aktif dan tanpa akses anon/authenticated. Tabel ini bukan log transaksi dan tidak memicu download state pada perangkat lain.
 
+Untuk mengaktifkan cache proyeksi terkompresi, jalankan `setup-projection-cache.sql` di SQL Editor Supabase sebagai admin proyek. Cache terbentuk saat kode baru memuat proyeksi dari data utama dan tabel cache sudah tersedia. Instance berikutnya mengambil cache dan perubahan setelah revisinya. Saat cache belum tersedia, rusak, berbeda versi, atau terlalu lama, aplikasi membaca data utama. SQL ini hanya menambahkan tabel cache privat, dengan RLS aktif dan izin untuk role backend.
+
 API Preview sengaja mengembalikan 503 secara bawaan. Jika perlu preview yang dapat menyimpan, gunakan database uji terpisah, origin preview yang tepat, lalu set ALLOW_PREVIEW_DATABASE=true hanya untuk lingkungan tersebut. Aplikasi tidak dapat membuktikan database benar-benar terpisah hanya dari flag ini; admin harus memastikan pemilihannya.
 
 ## 5. Pemeriksaan setelah deploy
@@ -66,6 +68,7 @@ API Preview sengaja mengembalikan 503 secara bawaan. Jika perlu preview yang dap
 4. Uji koneksi putus/retry dengan isian yang sama; periksa transaksi tidak tercatat ganda. Jangan menutup halaman ketika hasil simpan belum jelas.
 5. Uji kamera absensi, foto trip dan tiga foto meteran pada HP nyata. Periksa gambar dapat dibuka kembali setelah Functions dimulai ulang.
 6. Periksa Runtime Logs dan Usage pada Vercel serta egress Supabase. Jangan menyalakan debug yang mencetak password, cookie atau isi foto.
+7. Bandingkan `Supabase projection cache hit` dengan `Supabase projection bootstrap` di Runtime Logs. `payloadBytes` dan `deltaBytes` adalah ukuran perkiraan data yang dibaca. Gunakan Usage Supabase untuk angka egress harian aktual.
 
 Request dibatasi sekitar 4 MB oleh aplikasi agar berada di bawah batas platform 4,5 MB. Foto baru dikompresi maksimal 600 KiB per gambar. Foto lama yang lebih besar dari batas respons tidak otomatis diubah. Rincian laporan besar dibatasi; gunakan periode lebih pendek jika melebihi batas.
 

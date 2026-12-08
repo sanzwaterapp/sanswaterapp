@@ -2272,7 +2272,12 @@ export function createApp(options = {}) {
     d.audit(ctx.user, "settings.update", "application", null, changes);
     return { ok: true };
   });
-  route("GET", "/api/audit", "reports", async ({ readAudit }) => {
+  route("GET", "/api/audit", "reports", async ({ query, readAudit }) => {
+    if (query.get("view") === "summary")
+      return d.all(
+        `SELECT a.id,a.action,a.created_at,u.name actor FROM audit a
+         JOIN users u ON u.id=a.actor_id ORDER BY a.created_at DESC,a.rowid LIMIT 300`,
+      );
     if (readAudit) {
       const actors = new Map(
         d.all("SELECT id,name FROM users").map(({ id, name }) => [id, name]),
@@ -2286,6 +2291,23 @@ export function createApp(options = {}) {
       "SELECT a.*,u.name actor FROM audit a JOIN users u ON u.id=a.actor_id ORDER BY a.created_at DESC LIMIT 300",
     );
   });
+  route(
+    "GET",
+    "/api/audit/:id",
+    "reports",
+    async ({ params, readAuditDetails }) => {
+      const row = d.get(
+        "SELECT rowid,before_json,after_json FROM audit WHERE id=?",
+        params.id,
+      );
+      if (!row) fail("Catatan audit tidak ditemukan.", 404);
+      if (!readAuditDetails)
+        return { before_json: row.before_json, after_json: row.after_json };
+      const details = await readAuditDetails(row.rowid, params.id);
+      if (!details) fail("Catatan audit tidak ditemukan.", 404);
+      return details;
+    },
+  );
   route("GET", "/api/photos/:id", "login", (ctx) => {
     const p = d.find("photos", ctx.params.id),
       u = ctx.user;
@@ -2481,6 +2503,7 @@ export function createApp(options = {}) {
         params: url.pathname.match(match.regex).groups || {},
         headers,
         readAudit: cloudScope?.readAudit,
+        readAuditDetails: cloudScope?.readAuditDetails,
       };
       let result;
       const mutation =

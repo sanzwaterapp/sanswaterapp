@@ -3176,7 +3176,9 @@ function SettingsPage() {
   );
 }
 function Audit() {
-  const [rows, error] = useResource("/audit");
+  const [rows, error] = useResource("/audit?view=summary", {
+    keepPrevious: true,
+  });
   const labels = {
     "order.create": "Pesanan baru",
     "order.delete": "Pesanan dihapus",
@@ -3213,6 +3215,45 @@ function Audit() {
     "password.change": "Ganti kata sandi",
     "settings.update": "Pengaturan depot",
   };
+  return (
+    <>
+      <Header title="Riwayat perubahan" icon={ShieldCheck} back="settings" />
+      <main className="rv-body">
+        <p className="rv-error">{error}</p>
+        {!rows && !error && <LoadingState />}
+        {rows?.map((row) => (
+          <AuditEntry key={row.id} row={row} label={labels[row.action]} />
+        ))}
+      </main>
+    </>
+  );
+}
+function AuditEntry({ row, label }) {
+  const [opened, setOpened] = useState(false);
+  return (
+    <details
+      className="rv-card audit-row"
+      onToggle={(event) => {
+        if (event.currentTarget.open) setOpened(true);
+      }}
+    >
+      <summary>
+        <span>
+          <strong>{row.actor}</strong>
+          <small>
+            {dateLabel(row.created_at)} · {timeLabel(row.created_at)}
+          </small>
+        </span>
+        <span className="rv-soft-label">{label || "Perubahan catatan"}</span>
+      </summary>
+      {opened && <AuditEntryDetails id={row.id} />}
+    </details>
+  );
+}
+function AuditEntryDetails({ id }) {
+  const [row, error] = useResource("/audit/" + encodeURIComponent(id), {
+    live: false,
+  });
   function detail(value) {
     if (!value) return null;
     const record = JSON.parse(value);
@@ -3245,42 +3286,22 @@ function Audit() {
     );
   }
   return (
-    <>
-      <Header title="Riwayat perubahan" icon={ShieldCheck} back="settings" />
-      <main className="rv-body">
-        <p className="rv-error">{error}</p>
-        {!rows && !error && <LoadingState />}
-        {rows?.map((row) => (
-          <details className="rv-card audit-row" key={row.id}>
-            <summary>
-              <span>
-                <strong>{row.actor}</strong>
-                <small>
-                  {dateLabel(row.created_at)} · {timeLabel(row.created_at)}
-                </small>
-              </span>
-              <span className="rv-soft-label">
-                {labels[row.action] || "Perubahan catatan"}
-              </span>
-            </summary>
-            <div className="rv-purchase-detail">
-              {row.before_json && (
-                <>
-                  <small>Sebelumnya</small>
-                  {detail(row.before_json)}
-                </>
-              )}
-              {row.after_json && (
-                <>
-                  <small>Dicatat</small>
-                  {detail(row.after_json)}
-                </>
-              )}
-            </div>
-          </details>
-        ))}
-      </main>
-    </>
+    <div className="rv-purchase-detail">
+      {error && <p className="rv-error">{error}</p>}
+      {!row && !error && <LoadingState compact />}
+      {row?.before_json && (
+        <>
+          <small>Sebelumnya</small>
+          {detail(row.before_json)}
+        </>
+      )}
+      {row?.after_json && (
+        <>
+          <small>Dicatat</small>
+          {detail(row.after_json)}
+        </>
+      )}
+    </div>
   );
 }
 function Display() {

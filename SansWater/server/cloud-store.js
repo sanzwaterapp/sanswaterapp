@@ -2,6 +2,7 @@ import pg from "pg";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { rootCertificates } from "node:tls";
+import { createProjectionCache, maxSnapshotBytes } from "./projection-cache.js";
 
 // Supabase is authoritative. SQLite is a disposable server-side projection used
 // by the existing, constraint-checked business rules. Only changed rows travel
@@ -177,6 +178,15 @@ export async function createCloudStore(
         THEN ARRAY(SELECT jsonb_array_elements_text(${layoutParameter}::jsonb -> r.entity))
       END AS keys
     ) layout`;
+  const version = db.prepare("PRAGMA user_version").get().user_version;
+  const projectionCache = leanProjection
+    ? createProjectionCache(namespace, projectionLayout, [
+        version,
+        projectionFilter,
+        projectionPayload,
+        compactPayload,
+      ])
+    : null;
   const deletes = new Map(
     tables.map((table) => [
       table,
@@ -198,7 +208,6 @@ export async function createCloudStore(
       ];
     }),
   );
-  const version = db.prepare("PRAGMA user_version").get().user_version;
   db.exec(`CREATE TABLE IF NOT EXISTS _cloud_state(id INTEGER PRIMARY KEY CHECK(id=1),store_id TEXT NOT NULL,revision INTEGER NOT NULL);
     CREATE TEMP TABLE _cloud_dirty(entity TEXT NOT NULL,row_id INTEGER NOT NULL,PRIMARY KEY(entity,row_id));`);
   for (const entity of tables) {
@@ -290,6 +299,86 @@ export async function createCloudStore(
         return row ? cloudRow(entity, row) : { entity, row_id, payload: null };
       });
   }
+  async function readState(client, storeId, revision) {
+    const {
+      rows: [state],
+    } = await client.query(
+      `SELECT s.store_id,s.revision,s.schema_version,s.initialized,
+        COALESCE((SELECT jsonb_agg(jsonb_build_array(r.entity,r.row_id,${compactPayload}) ORDER BY r.entity,r.row_id)
+        FROM ${namespace}.records r ${projectionJoins("$3")}
+        WHERE s.store_id=$1 AND $2<=s.revision AND r.revision > $2 ${projectionFilter}),'[]'::jsonb) AS records
+        FROM ${namespace}.state s WHERE singleton=true`,
+      [storeId, revision, projectionLayout],
+    );
+    return state;
+  }
+  const expand = (records) =>
+    records.map(([entity, row_id, payload]) => ({ entity, row_id, payload }));
+
+  async function restoreSnapshot(client, state, snapshot) {
+    const delta =
+      Number(snapshot.revision) === Number(state.revision)
+        ? []
+        : (await readState(client, state.store_id, snapshot.revision)).records;
+    db.exec("SAVEPOINT restore_projection");
+    try {
+      applyRemote(snapshot.records, false);
+      applyRemote(expand(delta), false);
+      if (db.prepare("PRAGMA foreign_key_check").get())
+        throw new Error("Invalid snapshot relationships");
+    } catch {
+      db.exec("ROLLBACK TO restore_projection; RELEASE restore_projection");
+      console.warn("Supabase projection cache could not be restored");
+      return false;
+    }
+    db.exec("RELEASE restore_projection");
+    console.info("Supabase projection cache hit", {
+      rowCount: snapshot.records.length,
+      payloadBytes: snapshot.payloadBytes,
+      deltaRows: delta.length,
+      deltaBytes: delta.length ? Buffer.byteLength(JSON.stringify(delta)) : 0,
+    });
+    return true;
+  }
+
+  async function bootstrap(client, state) {
+    const cacheAvailable = await projectionCache?.available(client);
+    if (cacheAvailable) {
+      const snapshot = await projectionCache.read(client, state);
+      if (snapshot && (await restoreSnapshot(client, state, snapshot))) return;
+    }
+
+    let cacheRows = cacheAvailable ? [] : null;
+    let cursor = null;
+    let rowCount = 0;
+    let payloadBytes = 0;
+    for (;;) {
+      const { rows: batch } = await client.query(
+        `SELECT entity,row_id,${compactPayload} AS payload
+         FROM ${namespace}.records r ${projectionJoins("$4")}
+         WHERE r.payload IS NOT NULL ${projectionFilter} AND ($1::text IS NULL OR (entity,row_id)>($1::text,$2::bigint))
+         ORDER BY entity,row_id LIMIT $3`,
+        [
+          cursor?.entity ?? null,
+          cursor?.row_id ?? 0,
+          bootstrapBatchSize,
+          projectionLayout,
+        ],
+      );
+      applyRemote(batch, false);
+      rowCount += batch.length;
+      if (leanProjection) payloadBytes += Buffer.byteLength(JSON.stringify(batch));
+      if (payloadBytes > maxSnapshotBytes) cacheRows = null;
+      cacheRows?.push(...batch);
+      if (batch.length < bootstrapBatchSize) break;
+      cursor = batch.at(-1);
+    }
+    if (leanProjection)
+      console.info("Supabase projection bootstrap", { rowCount, payloadBytes });
+    if (cacheRows?.length === rowCount && !db.prepare("PRAGMA foreign_key_check").get())
+      await projectionCache.write(client, state, cacheRows);
+  }
+
   async function begin() {
     if (closed) throw unavailable();
     const release = await acquire();
@@ -326,15 +415,11 @@ export async function createCloudStore(
         `BEGIN; SET LOCAL lock_timeout='20s'; SET LOCAL idle_in_transaction_session_timeout='120s'; SELECT pg_advisory_xact_lock(${LOCK});`,
       );
       const local = db.prepare("SELECT * FROM _cloud_state WHERE id=1").get();
-      const state = (
-        await client.query(
-          `SELECT s.*, COALESCE((SELECT jsonb_agg(jsonb_build_array(r.entity,r.row_id,${compactPayload}) ORDER BY r.entity,r.row_id)
-        FROM ${namespace}.records r ${projectionJoins("$3")}
-        WHERE s.store_id=$1 AND $2<=s.revision AND r.revision > $2 ${projectionFilter}),'[]'::jsonb) AS records
-        FROM ${namespace}.state s WHERE singleton=true`,
-          [local?.store_id || null, local?.revision ?? -1, projectionLayout],
-        )
-      ).rows[0];
+      const state = await readState(
+        client,
+        local?.store_id ?? null,
+        local?.revision ?? -1,
+      );
       if (!state?.initialized)
         throw new Error(
           "Data awal belum diimpor ke Supabase. Jalankan db:import terlebih dahulu.",
@@ -345,48 +430,15 @@ export async function createCloudStore(
         !local ||
         local.store_id !== state.store_id ||
         local.revision > Number(state.revision);
-      const rows = state.records.map(([entity, row_id, payload]) => ({
-        entity,
-        row_id,
-        payload,
-      }));
       db.exec("BEGIN IMMEDIATE");
       localOpen = true;
-      applyRemote(rows, full);
-      if (full) {
-        // Cold instances still reconstruct the authoritative projection, but
-        // send values in SQLite column order to avoid repeating JSON field
-        // names on every row. An invalid shape still fails local validation.
-        let cursor = null, rowCount = 0, payloadBytes = 0;
-        for (;;) {
-          const batch = (
-            await client.query(
-              `SELECT entity,row_id,${compactPayload} AS payload
-             FROM ${namespace}.records r ${projectionJoins("$4")}
-             WHERE r.payload IS NOT NULL ${projectionFilter} AND ($1::text IS NULL OR (entity,row_id)>($1::text,$2::bigint))
-             ORDER BY entity,row_id LIMIT $3`,
-              [
-                cursor?.entity ?? null,
-                cursor?.row_id ?? 0,
-                bootstrapBatchSize,
-                projectionLayout,
-              ],
-            )
-          ).rows;
-          applyRemote(batch, false);
-          rowCount += batch.length;
-          payloadBytes += Buffer.byteLength(JSON.stringify(batch));
-          if (batch.length < bootstrapBatchSize) break;
-          cursor = batch.at(-1);
-        }
-        if (leanProjection)
-          console.info("Supabase projection bootstrap", { rowCount, payloadBytes });
-      }
+      applyRemote(expand(state.records), full);
+      if (full) await bootstrap(client, state);
       db.prepare(
         "INSERT INTO _cloud_state VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET store_id=excluded.store_id,revision=excluded.revision",
       ).run(state.store_id, Number(state.revision));
       db.exec("DELETE FROM _cloud_dirty");
-      if (leanProjection && (full || rows.length)) {
+      if (leanProjection && (full || state.records.length)) {
         // The projection contains committed Postgres data. Keep it even if
         // the request is rejected or rolls back preflight to upload photos.
         // The advisory lock stays held across both SQLite transactions.
@@ -407,6 +459,20 @@ export async function createCloudStore(
                  LIMIT 300`,
               );
               return rows.map(({ payload }) => payload);
+            }
+          : null,
+        readAuditDetails: leanProjection
+          ? async (rowId, id) => {
+              const {
+                rows: [row],
+              } = await client.query(
+                `SELECT payload->>'before_json' AS before_json,
+                        payload->>'after_json' AS after_json
+                 FROM ${namespace}.records
+                 WHERE entity='audit' AND row_id=$1 AND payload->>'id'=$2`,
+                [rowId, id],
+              );
+              return row;
             }
           : null,
         prepareReplay: leanProjection

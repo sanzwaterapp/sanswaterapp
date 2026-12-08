@@ -590,12 +590,14 @@ export function createApprovedPages(UI) {
         data.user.owner
           ? null
           : "/home-summary?day=" + encodeURIComponent(data.today),
+        { versionKey: data.staffHomeVersions?.summary },
       ),
       todayActivity = todaySummary?.day === data.today ? todaySummary : null,
       [activity, activityError] = useResource(
         data.user.owner || isToday || dates.from !== dates.to
           ? null
           : "/home-summary?view=activity&" + query,
+        { versionKey: data.staffHomeVersions?.activity },
       ),
       selectedSummary = isToday
         ? todayActivity
@@ -604,6 +606,7 @@ export function createApprovedPages(UI) {
           : null,
       [payroll, payrollError] = useResource(
         data.user.owner ? null : "/payroll?view=own&" + query,
+        { versionKey: data.staffHomeVersions?.payroll },
       ),
       ownPayroll =
         payroll?.from === dates.from && payroll?.to === dates.to

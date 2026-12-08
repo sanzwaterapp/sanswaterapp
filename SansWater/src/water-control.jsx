@@ -36,6 +36,7 @@ export function createWaterControl({
       // Saving still checks the authoritative baseline/catalog on the server.
       [info, error] = useResource("/water-control?revision=" + revision, {
         live: false,
+        cache: false,
       }),
       [draft, setDraft] = useState({}),
       [stockDraft, setStockDraft] = useState({}),

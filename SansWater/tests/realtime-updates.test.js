@@ -41,6 +41,20 @@ test("a valid depot session receives a signed, read-only Realtime credential", a
   const headers = { cookie: setup.headers.get("set-cookie").split(";")[0] };
   const state = await (await fetch(`${api}/state`, { headers })).json();
   assert.equal(state.realtimeEnabled, true);
+  const compact = await (await fetch(`${api}/state?view=home`, { headers })).json();
+  assert.equal(compact.stateView, "home");
+  assert.deepEqual(compact.user, state.user);
+  assert.deepEqual(compact.products, state.products);
+  for (const key of ["customers", "orders", "trips", "debts", "staff"]) {
+    assert.ok(Array.isArray(state[key]));
+    assert.equal(Object.hasOwn(compact, key), false);
+    assert.equal(Object.hasOwn(compact.partVersions, key), false);
+  }
+  const known = new URLSearchParams({ view: "home", known: JSON.stringify(compact.partVersions) });
+  const unchanged = await (await fetch(`${api}/state?${known}`, { headers })).json();
+  assert.equal(unchanged.stateView, "home");
+  assert.equal(unchanged.partial, true);
+  assert.equal(Object.hasOwn(unchanged, "products"), false);
   const response = await fetch(`${api}/realtime-session`, { headers });
   assert.equal(response.status, 200);
   assert.equal(response.headers.get("cache-control"), "no-store");
@@ -73,6 +87,30 @@ test("a valid depot session receives a signed, read-only Realtime credential", a
     (await fetch(`${api}/realtime-session`, { headers })).status,
     401,
   );
+});
+
+test("returning at WIB rollover refreshes daily data even at the same revision", async () => {
+  const documentImpl = Object.assign(new EventTarget(), { visibilityState: "visible" });
+  const state = { today: "2026-12-08", syncVersion: "store:1" };
+  const updates = [];
+  const timers = [];
+  const stop = connectLiveUpdates({
+    documentImpl,
+    windowImpl: new EventTarget(),
+    getState: () => state,
+    refresh: (...args) => updates.push(args),
+    request: async () => ({ day: "2026-12-09", version: "store:1" }),
+    setTimer: (fn, delay) => { if (delay === 150) timers.push(fn); },
+    clearTimer() {},
+  });
+  try {
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(timers.length, 1);
+    timers[0]();
+    assert.deepEqual(updates, [["store:1", "2026-12-09"]]);
+  } finally {
+    stop();
+  }
 });
 
 test("missed revisions catch up at join and after disconnect, and hidden tabs stop", async () => {

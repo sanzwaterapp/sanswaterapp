@@ -5,6 +5,7 @@ import React, {
   createContext,
   useContext,
   useEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
@@ -88,6 +89,7 @@ import { createPayroll } from "./report-explorer.jsx";
 import { createAccountMenu } from "./account-menu.jsx";
 import { connectLiveUpdates } from "./live-updates.js";
 import { coversVersion } from "./sync-version.js";
+import { createResourceCache } from "./resource-cache.js";
 
 const Context = createContext();
 const useApp = () => useContext(Context);
@@ -387,10 +389,19 @@ export function App() {
     [tick, setTick] = useState(Date.now()),
     [preferences, setPreferences] = useState(readPreferences);
   const sessionEpoch = useRef(0);
+  const pageRef = useRef(page);
   const accountRef = useRef(null);
   const dataRef = useRef(data);
   dataRef.current = data;
   const refreshFlight = useRef(null);
+  const accountScope = JSON.stringify([
+    sessionEpoch.current,
+    data?.user?.id,
+    data?.user?.owner,
+    data?.user?.permissions,
+    data?.syncVersion?.split(":")[0],
+  ]);
+  const resourceCache = useMemo(createResourceCache, [accountScope, data?.today]);
   function savePreferences(next) {
     const value = normalizePreferences(next);
     setPreferences(value);
@@ -400,33 +411,43 @@ export function App() {
       /* The current tab still applies the preference. */
     }
   }
-  const refresh = async (minimumVersion, retried = false) => {
+  const refresh = async (minimumVersion, minimumDay, retried = false) => {
     const epoch = sessionEpoch.current;
-    if (refreshFlight.current?.epoch === epoch) {
+    const home = pageRef.current === "home";
+    const stateUrl = home ? "/state?view=home" : "/state";
+    if (
+      refreshFlight.current?.epoch === epoch &&
+      refreshFlight.current.home === home
+    ) {
       const value = await refreshFlight.current.promise;
       if (
         !retried &&
         epoch === sessionEpoch.current &&
-        minimumVersion &&
-        !coversVersion(value.syncVersion, minimumVersion)
+        (!coversVersion(value.syncVersion, minimumVersion) ||
+          (minimumDay && value.today !== minimumDay))
       )
-        return refresh(minimumVersion, true);
+        return refresh(minimumVersion, minimumDay, true);
       return value;
     }
-    const pending = { epoch, promise: null };
+    const pending = { epoch, home, promise: null };
     const base = dataRef.current;
-    const known = base?.partVersions;
-    pending.promise = api(
-      "/state" +
-        (known ? "?known=" + encodeURIComponent(JSON.stringify(known)) : ""),
-    )
+    const known = base?.viewHome === home && base.partVersions;
+    const knownQuery = known
+      ? (home ? "&" : "?") + new URLSearchParams({ known: JSON.stringify(known) })
+      : "";
+    pending.promise = api(stateUrl + knownQuery)
       .then(async (response) => {
-        const value = response.partial
+        const snapshot = response.partial
           ? base?.user?.id === response.user?.id
             ? { ...base, ...response }
-            : await api("/state")
+            : await api(stateUrl)
           : response;
-        if (epoch === sessionEpoch.current) {
+        const value = { ...snapshot, viewHome: home };
+        if (
+          epoch === sessionEpoch.current &&
+          refreshFlight.current === pending &&
+          (pageRef.current === "home") === home
+        ) {
           dataRef.current = value;
           setData(value);
         }
@@ -439,6 +460,7 @@ export function App() {
     return pending.promise;
   };
   const load = async () => {
+    resourceCache.clear();
     const epoch = ++sessionEpoch.current;
     dataRef.current = null;
     const value = await api("/session");
@@ -450,12 +472,18 @@ export function App() {
   useEffect(() => {
     load().catch((e) => setError(e.message));
     const handler = () => {
-      setPage(window.location.hash.slice(1).split("?")[0] || "home");
+      const next = window.location.hash.slice(1).split("?")[0] || "home";
+      pageRef.current = next;
+      setPage(next);
       setRouteKey(window.location.hash);
       setError("");
       setMenuOpen(false);
       setAccountOpen(false);
       window.scrollTo(0, 0);
+      const currentHome = dataRef.current?.viewHome ?? refreshFlight.current?.home;
+      if (currentHome != null && currentHome !== (next === "home")) {
+        refresh().catch((e) => setError(e.message));
+      }
     };
     window.addEventListener("hashchange", handler);
     return () => window.removeEventListener("hashchange", handler);
@@ -486,7 +514,7 @@ export function App() {
     if (!data) return;
     return connectLiveUpdates({
       getState: () => dataRef.current,
-      refresh: (version) => refresh(version),
+      refresh: (version, day) => refresh(version, day),
       onStatus: setSyncStatus,
       onUnauthorized: () =>
         window.dispatchEvent(new Event("depot:unauthorized")),
@@ -519,6 +547,8 @@ export function App() {
   }
   const context = {
     data,
+    accountScope,
+    resourceCache,
     refresh,
     act,
     busy,
@@ -576,10 +606,12 @@ export function App() {
         ? "orders"
         : "other";
   const allowed = canAccessPage(data.user, page);
+  const pageReady = data.viewHome === (page === "home");
   const isDeparture = page === "departure" && allowed;
   async function logout() {
     try {
       sessionEpoch.current++;
+      resourceCache.clear();
       await api("/logout", { method: "POST" });
       window.location.reload();
     } catch (err) {
@@ -650,7 +682,20 @@ export function App() {
                 : "Menyambungkan kembali pembaruan…"}
             </div>
           )}
-          {allowed ? (
+          {allowed && !pageReady ? (
+            <main className="rv-body">
+              {error ? (
+                <button
+                  onClick={() => {
+                    setError("");
+                    refresh().catch((e) => setError(e.message));
+                  }}
+                >
+                  Coba kembali
+                </button>
+              ) : <LoadingState />}
+            </main>
+          ) : allowed ? (
             <Page key={routeKey} />
           ) : (
             <>
@@ -699,29 +744,37 @@ export function App() {
 }
 function useResource(
   path,
-  { keepPrevious = false, resetKey, live = true } = {},
+  { keepPrevious = false, resetKey, live = true, versionKey, cache = true } = {},
 ) {
-  const { data } = useApp();
-  const version = live ? data.syncVersion : null;
-  const [value, setValue] = useState(null),
+  const { data, accountScope, resourceCache } = useApp();
+  const pageCache = cache ? resourceCache : null;
+  const resourceScope = pageCache ?? accountScope;
+  const version = live ? (versionKey ?? data.syncVersion) : null;
+  const latestVersion = useRef(data.syncVersion);
+  latestVersion.current = data.syncVersion;
+  const cacheKey = path && JSON.stringify([path, resetKey]);
+  const [result, setResult] = useState(null),
     [error, setError] = useState("");
-  const previousResetKey = useRef(resetKey);
-  const previousPath = useRef(null);
   useEffect(() => {
+    const cacheVersion = version ?? latestVersion.current;
+    const cached = cacheKey ? pageCache?.get(cacheKey, cacheVersion) : null;
+    setError("");
+    setResult((previous) => {
+      if (cached) return { value: cached.value, resourceScope, path, resetKey };
+      return previous?.resourceScope === resourceScope &&
+        previous.resetKey === resetKey &&
+        (keepPrevious || previous.path === path)
+        ? previous
+        : null;
+    });
+    if (!path || cached?.fresh) return;
     let active = true;
     const controller = new AbortController();
-    if (
-      (!keepPrevious && previousPath.current !== path) ||
-      previousResetKey.current !== resetKey
-    )
-      setValue(null);
-    previousPath.current = path;
-    previousResetKey.current = resetKey;
-    if (!path) return;
     api(path, { signal: controller.signal })
       .then((v) => {
         if (active) {
-          setValue(v);
+          pageCache?.put(cacheKey, cacheVersion, v);
+          setResult({ value: v, resourceScope, path, resetKey });
           setError("");
         }
       })
@@ -732,7 +785,25 @@ function useResource(
       active = false;
       controller.abort();
     };
-  }, [path, keepPrevious, resetKey, version]);
+  }, [path, keepPrevious, resetKey, version, resourceScope, pageCache, cacheKey]);
+  const value =
+    result?.resourceScope === resourceScope &&
+    result.resetKey === resetKey &&
+    (keepPrevious || result.path === path)
+      ? result.value
+      : null;
+  function setValue(update) {
+    if (cacheKey) pageCache?.remove(cacheKey);
+    setResult((previous) => ({
+      value:
+        typeof update === "function"
+          ? update(previous?.resourceScope === resourceScope ? previous.value : null)
+          : update,
+      resourceScope,
+      path,
+      resetKey,
+    }));
+  }
   return [value, error, setValue];
 }
 function Period({

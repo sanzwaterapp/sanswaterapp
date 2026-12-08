@@ -412,14 +412,15 @@ export function createApp(options = {}) {
     ["orders", "trips", "counter", "customers", "debts", "reports"].some(
       (permission) => has(user, permission),
     );
-  route("GET", "/api/state", "login", (ctx) => {
+  route("GET", "/api/state", "login", async (ctx) => {
     const u = ctx.user,
+      home = ctx.query.get("view") === "home",
       operational = hasOperationalAccess(u),
       today = dayWib(d.now()),
       since = new Date(
         new Date(d.now()).getTime() - 90 * 86400000,
       ).toISOString();
-    const orders = operational
+    const orders = !home && operational
       ? d
           .all(
             "SELECT o.*,u.name courier FROM orders o LEFT JOIN trips t ON t.id=o.current_trip_id LEFT JOIN users u ON u.id=t.courier_id WHERE o.status NOT IN ('done','cancel') OR o.id IN (SELECT id FROM orders WHERE status IN ('done','cancel') AND created_at>=? ORDER BY created_at DESC LIMIT 200) ORDER BY o.received_at ASC",
@@ -427,7 +428,7 @@ export function createApp(options = {}) {
           )
           .map(orderWithPayment)
       : [];
-    const trips = has(u, "trips")
+    const trips = !home && has(u, "trips")
       ? d
           .all(
             "SELECT t.*,u.name courier FROM trips t JOIN users u ON u.id=t.courier_id WHERE (t.closed_at IS NULL OR t.id IN (SELECT id FROM trips WHERE closed_at IS NOT NULL AND departed_at>=? AND (courier_id=? OR ?=1) ORDER BY departed_at DESC LIMIT 100)) AND (t.courier_id=? OR ?=1) ORDER BY t.departed_at DESC",
@@ -454,18 +455,20 @@ export function createApp(options = {}) {
               })),
           }))
       : [];
-    const attendance = u.owner
-      ? d.all(
-          "SELECT a.*,u.name FROM attendance a JOIN users u ON u.id=a.user_id WHERE day=? ORDER BY created_at",
-          today,
-        )
-      : d.all(
-          "SELECT a.*,u.name FROM attendance a JOIN users u ON u.id=a.user_id WHERE day=? AND user_id=?",
-          today,
-          u.id,
-        );
+    const attendance = home
+      ? []
+      : u.owner
+        ? d.all(
+            "SELECT a.*,u.name FROM attendance a JOIN users u ON u.id=a.user_id WHERE day=? ORDER BY created_at",
+            today,
+          )
+        : d.all(
+            "SELECT a.*,u.name FROM attendance a JOIN users u ON u.id=a.user_id WHERE day=? AND user_id=?",
+            today,
+            u.id,
+          );
     const debts =
-      has(u, "debts") || has(u, "reports")
+      !home && (has(u, "debts") || has(u, "reports"))
         ? d.all(
             `SELECT c.id,c.code,c.name,SUM(i.net+i.shipping-COALESCE(a.paid,0)) total,COUNT(*) count FROM invoices i JOIN customers c ON c.id=i.customer_id LEFT JOIN (SELECT invoice_id,SUM(amount) paid FROM allocations GROUP BY invoice_id) a ON a.invoice_id=i.id WHERE i.net+i.shipping>COALESCE(a.paid,0) GROUP BY c.id ORDER BY total DESC`,
           )
@@ -482,7 +485,7 @@ export function createApp(options = {}) {
           .map((r) => [r.key, r.value]),
       ),
       today,
-      nextTripNumber: has(u, "trips")
+      nextTripNumber: !home && has(u, "trips")
         ? d.get(
             "SELECT COALESCE(MAX(number),0)+1 number FROM trips WHERE day=?",
             today,
@@ -492,7 +495,7 @@ export function createApp(options = {}) {
       permissions: PERMISSIONS,
       cashFunds: listCashFunds(db),
       categories:
-        operational || has(u, "catalog")
+        !home && (operational || has(u, "catalog"))
           ? d.all("SELECT * FROM categories ORDER BY rowid").map((c) => ({
               ...c,
               fund: categoryFund(db, c.id),
@@ -504,7 +507,9 @@ export function createApp(options = {}) {
             }))
           : [],
       products:
-        operational || has(u, "catalog") || has(u, "stock")
+        (home
+          ? has(u, "stock")
+          : operational || has(u, "catalog") || has(u, "stock"))
           ? d
               .all(
                 "SELECT * FROM products WHERE NOT EXISTS (SELECT 1 FROM settings WHERE key='productArchived:'||products.id) ORDER BY rowid",
@@ -515,7 +520,7 @@ export function createApp(options = {}) {
               }))
           : [],
       archivedProducts:
-        operational || has(u, "catalog") || has(u, "stock")
+        !home && (operational || has(u, "catalog") || has(u, "stock"))
           ? d
               .all(
                 "SELECT * FROM products WHERE EXISTS (SELECT 1 FROM settings WHERE key='productArchived:'||products.id) ORDER BY rowid",
@@ -525,24 +530,24 @@ export function createApp(options = {}) {
                 fund: categoryFund(db, p.category_id),
               }))
           : [],
-      customers: operational
+      customers: !home && operational
         ? d.all(
             "SELECT c.*,EXISTS(SELECT 1 FROM settings s WHERE s.key='customer.archived:'||c.id) archived FROM customers c ORDER BY c.code COLLATE NOCASE LIMIT 2000",
           )
         : [],
-      customerGroups: operational
+      customerGroups: !home && operational
         ? d.all(
             "SELECT prefix,name FROM customer_groups ORDER BY prefix COLLATE NOCASE",
           )
         : [],
       orders,
-      dailyCounts: operational
+      dailyCounts: !home && operational
         ? d.orderCounts(d.period(new URLSearchParams({ from: today })))
         : {},
       trips,
       attendance,
       debts,
-      staff: has(u, "staff")
+      staff: !home && has(u, "staff")
         ? d
             .all(
               "SELECT * FROM users WHERE id NOT IN (SELECT substr(key,15) FROM settings WHERE key LIKE 'staffArchived:%') ORDER BY name",
@@ -554,7 +559,7 @@ export function createApp(options = {}) {
           orders.filter((o) => ["done", "cancel"].includes(o.status)).length >=
           200,
         customers:
-          operational && d.get("SELECT COUNT(*) n FROM customers").n > 2000,
+          !home && operational && d.get("SELECT COUNT(*) n FROM customers").n > 2000,
       },
     };
     let known = {};
@@ -568,6 +573,26 @@ export function createApp(options = {}) {
       }
       if (!known || typeof known !== "object" || Array.isArray(known))
         fail("Versi tampilan belum benar.");
+    }
+    if (home) {
+      snapshot.stateView = "home";
+      for (const key of [
+        "nextTripNumber",
+        "categories",
+        "archivedProducts",
+        "customers",
+        "customerGroups",
+        "orders",
+        "dailyCounts",
+        "trips",
+        "attendance",
+        "debts",
+        "staff",
+        "limits",
+      ])
+        delete snapshot[key];
+      if (!u.owner)
+        snapshot.staffHomeVersions = (await ctx.readStaffHomeVersions?.()) ?? null;
     }
     const parts = [
       "settings",
@@ -584,7 +609,7 @@ export function createApp(options = {}) {
       "attendance",
       "debts",
       "staff",
-    ];
+    ].filter((key) => Object.hasOwn(snapshot, key));
     snapshot.partVersions = Object.fromEntries(
       parts.map((key) => [
         key,
@@ -2504,6 +2529,7 @@ export function createApp(options = {}) {
         headers,
         readAudit: cloudScope?.readAudit,
         readAuditDetails: cloudScope?.readAuditDetails,
+        readStaffHomeVersions: cloudScope?.readStaffHomeVersions,
       };
       let result;
       const mutation =

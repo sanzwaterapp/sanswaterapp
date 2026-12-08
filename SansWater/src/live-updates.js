@@ -87,12 +87,16 @@ export function connectLiveUpdates({
       )
         return;
       if (!coversVersion(scope.pending, version)) scope.pending = version;
+      if (day) scope.pendingDay = day;
       if (scope.refresh == null)
         scope.refresh = setTimer(() => {
           scope.refresh = null;
           const minimum = scope.pending;
+          const minimumDay = scope.pendingDay;
           scope.pending = null;
-          if (current()) Promise.resolve(refresh(minimum)).catch(reportError);
+          scope.pendingDay = null;
+          if (current())
+            Promise.resolve(refresh(minimum, minimumDay)).catch(reportError);
         }, 150);
     }
 

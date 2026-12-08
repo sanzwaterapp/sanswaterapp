@@ -8,6 +8,23 @@ import { createProjectionCache, maxSnapshotBytes } from "./projection-cache.js";
 // by the existing, constraint-checked business rules. Only changed rows travel
 // over the network; an HTTP success is sent only after the Postgres COMMIT.
 const LOCK = 731406211;
+// Dependencies of the staff dashboard queries, including historical corrections
+// and deletions. Revisions include tombstones until the store is replaced.
+const staffHomeEntities = {
+  summary: [
+    "orders",
+    "invoices",
+    "trips",
+    "trip_orders",
+    "users",
+    "payments",
+    "attendance",
+    "audit",
+  ],
+  activity: ["payments", "attendance", "audit"],
+  payroll: ["invoices", "trips", "users", "water_checks", "settings"],
+};
+const homeEntities = [...new Set(Object.values(staffHomeEntities).flat())];
 const identifier = (value) => {
   if (!/^[a-z_][a-z0-9_]*$/.test(value))
     throw new Error("Invalid store identifier");
@@ -464,6 +481,26 @@ export async function createCloudStore(
       }
       return {
         rollback,
+        async readStaffHomeVersions() {
+          const { rows } = await client.query(
+            `SELECT entity,max(revision) revision FROM ${namespace}.records
+             WHERE entity=ANY($1::text[]) AND
+               (entity<>'audit' OR payload IS NULL OR payload->>'action'='attendance.in')
+               AND (entity<>'settings' OR payload IS NULL OR payload->>'key' LIKE 'payroll.%')
+             GROUP BY entity`,
+            [homeEntities],
+          );
+          const revisions = new Map(
+            rows.map(({ entity, revision }) => [entity, Number(revision)]),
+          );
+          return Object.fromEntries(
+            Object.entries(staffHomeEntities).map(([name, entities]) => [
+              name,
+              state.store_id + ":" +
+                Math.max(...entities.map((entity) => revisions.get(entity) ?? 0)),
+            ]),
+          );
+        },
         readAudit: leanProjection
           ? async () => {
               const { rows } = await client.query(

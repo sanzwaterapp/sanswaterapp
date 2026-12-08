@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
 import { promisify } from "node:util";
-import { gzip, gunzip } from "node:zlib";
+import { brotliCompress, brotliDecompress, constants } from "node:zlib";
 
-const compress = promisify(gzip);
-const decompress = promisify(gunzip);
+const compress = promisify(brotliCompress);
+const decompress = promisify(brotliDecompress);
 const maxCompressedBytes = 8 * 1024 * 1024;
 export const maxSnapshotBytes = 64 * 1024 * 1024;
 const maxRevisionLag = 500;
@@ -24,7 +24,7 @@ async function optionalQuery(client, text, values) {
 export function createProjectionCache(namespace, layout, payloadFormat) {
   const table = `${namespace}.projection_cache`;
   const layoutKey = createHash("sha256")
-    .update(JSON.stringify([layout, payloadFormat]))
+    .update(JSON.stringify(["brotli-tuples-v1", layout, payloadFormat]))
     .digest("hex");
 
   return {
@@ -64,7 +64,9 @@ export function createProjectionCache(namespace, layout, payloadFormat) {
       try {
         const json = Buffer.from(JSON.stringify(records));
         if (json.length > maxSnapshotBytes) return;
-        snapshot = await compress(json);
+        snapshot = await compress(json, {
+          params: { [constants.BROTLI_PARAM_QUALITY]: 6 },
+        });
       } catch {
         console.warn("Supabase projection cache could not be saved");
         return;

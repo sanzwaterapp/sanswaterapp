@@ -314,6 +314,7 @@ export async function createCloudStore(
   }
   const expand = (records) =>
     records.map(([entity, row_id, payload]) => ({ entity, row_id, payload }));
+  const snapshotRefreshLag = 100;
 
   async function restoreSnapshot(client, state, snapshot) {
     const delta =
@@ -322,7 +323,7 @@ export async function createCloudStore(
         : (await readState(client, state.store_id, snapshot.revision)).records;
     db.exec("SAVEPOINT restore_projection");
     try {
-      applyRemote(snapshot.records, false);
+      applyRemote(expand(snapshot.records), false);
       applyRemote(expand(delta), false);
       if (db.prepare("PRAGMA foreign_key_check").get())
         throw new Error("Invalid snapshot relationships");
@@ -338,6 +339,17 @@ export async function createCloudStore(
       deltaRows: delta.length,
       deltaBytes: delta.length ? Buffer.byteLength(JSON.stringify(delta)) : 0,
     });
+    if (Number(state.revision) - Number(snapshot.revision) >= snapshotRefreshLag) {
+      const key = ([entity, rowId]) => `${entity}:${rowId}`;
+      const current = new Map(
+        snapshot.records.map((record) => [key(record), record]),
+      );
+      for (const record of delta) {
+        if (record[2] === null) current.delete(key(record));
+        else current.set(key(record), record);
+      }
+      await projectionCache.write(client, state, [...current.values()]);
+    }
     return true;
   }
 
@@ -369,7 +381,9 @@ export async function createCloudStore(
       rowCount += batch.length;
       if (leanProjection) payloadBytes += Buffer.byteLength(JSON.stringify(batch));
       if (payloadBytes > maxSnapshotBytes) cacheRows = null;
-      cacheRows?.push(...batch);
+      if (cacheRows)
+        for (const { entity, row_id, payload } of batch)
+          cacheRows.push([entity, row_id, payload]);
       if (batch.length < bootstrapBatchSize) break;
       cursor = batch.at(-1);
     }
